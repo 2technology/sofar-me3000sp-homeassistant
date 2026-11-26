@@ -1,5 +1,48 @@
 # Changelog
 
+## v2.6.0 — 2026-11-26
+
+Safety release after a field incident: an `unknown` battery SOC was read as
+0 %, which started a force charge from the grid that ran for almost four
+hours (about 5.6 kWh) and pushed the quarter average over the peak threshold.
+
+### Fixed
+
+- **No action on missing data.** Battery SOC, grid import and grid export are
+  now read without a default. If any of them holds no real value, the
+  integration goes to `auto` and reports `Fail-safe: … → auto, no action on
+  missing data`. Before, `unknown` and `unavailable` silently became 0.
+- **Stale data is treated as missing.** The integration tracks when the
+  inverter and the meter last reported. Older than 5 minutes
+  (`INVERTER_MAX_AGE_SECONDS`, `METER_MAX_AGE_SECONDS`) counts as missing.
+  Inverter freshness is the freshest report of any sensor on the same device
+  as the SOC entity, because a single unchanged value is not reported again.
+- **Force charge ranks below the peak guard.** Its rate is limited to the
+  import headroom of the running clock quarter (90 % of the lower of the peak
+  threshold and the quarter budget, minus the house load). With no headroom,
+  or with the quarter already projected over the threshold, it pauses in
+  `standby`.
+- **Force charge now runs to its target.** It used to stop as soon as the SOC
+  rose back above the start threshold, so `SOC Force Charge Target` had no
+  effect. On reaching the target it hands over to the strategy in `auto`
+  instead of leaving the inverter in `charge`.
+- **Recovery charge (peak shaving) uses the same peak limit** instead of a
+  fixed 1500 W.
+- Strategy status shows `SOC: n/a` instead of `SOC: 0%` when the SOC is unknown.
+
+### Added
+
+- `safety.py`: Home Assistant-free module with the validity rules and the
+  peak-safe charge rate, covered by `tests/test_safety.py` (20 tests).
+- `sensor.sofar_decision_reason` attributes `data_problems` and
+  `force_charge_rate_w`.
+
+### Known limitation
+
+- Inverter freshness looks at every sensor of the ESPHome device. A sensor
+  that keeps changing without the Modbus link (Wi-Fi signal, uptime) would
+  hide a dead link. The stock firmware in `esphome/` has no such sensor.
+
 ## v2.5.1 — 2026-07-08
 
 ### README visual refresh
