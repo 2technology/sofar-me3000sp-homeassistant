@@ -1,6 +1,6 @@
 [project]
 name = "sofar-me3000sp-homeassistant"
-version = "2.5.7"
+version = "2.6.0"
 description = "HACS custom integration for smart SOFAR ME3000SP battery inverter control in Home Assistant"
 readme = "README.md"
 license = {text = "MIT"}

@@ -27,8 +27,10 @@ from homeassistant.const import (
 )
 from homeassistant.core import HomeAssistant
 from homeassistant.exceptions import ServiceValidationError
+from homeassistant.helpers import entity_registry as er
 from homeassistant.helpers.dispatcher import async_dispatcher_send
 from homeassistant.helpers.event import async_track_state_change_event, async_track_time_interval
+from homeassistant.util import dt as dt_util
 
 from .const import (
     BALANCE_HOLD_SECONDS,
@@ -65,6 +67,8 @@ from .const import (
     FORECAST_HIGH_KWH,
     FORECAST_LOW_KWH,
     FORECAST_NEXT_HOUR_SKIP_WH,
+    INVERTER_MAX_AGE_SECONDS,
+    METER_MAX_AGE_SECONDS,
     MODE_AUTO,
     MODE_CHARGE,
     MODE_DISCHARGE,
@@ -97,6 +101,7 @@ from .const import (
 )
 from .number import _get_number_helper
 from .quarter import _fmt_mmss, _set_hold, _update_quarter_tracker
+from .safety import data_problems, parse_number, peak_safe_charge_rate
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -223,6 +228,58 @@ def _get_entity_str(hass: HomeAssistant, entity_id: str, default=""):
     return str(state.state)
 
 
+def _read_number(hass: HomeAssistant, entity_id: str) -> float | None:
+    """Numeric state of an entity, or None when it holds no real value.
+
+    Unlike _get_entity_state this never invents a 0: the caller must be
+    able to tell "zero" from "unknown".
+    """
+    state = hass.states.get(entity_id)
+    return parse_number(state.state) if state is not None else None
+
+
+def _report_age(hass: HomeAssistant, entity_ids: list[str]) -> float | None:
+    """Seconds since the freshest of these entities last reported a real value.
+
+    None when no entity holds a real value, so the age cannot be judged.
+    """
+    newest = None
+    for entity_id in entity_ids:
+        state = hass.states.get(entity_id)
+        if state is None or state.state in (STATE_UNAVAILABLE, STATE_UNKNOWN):
+            continue
+        reported = getattr(state, "last_reported", None) or state.last_updated
+        if newest is None or reported > newest:
+            newest = reported
+    if newest is None:
+        return None
+    return max(0.0, (dt_util.utcnow() - newest).total_seconds())
+
+
+def _inverter_entities(hass: HomeAssistant, store: dict, soc_entity: str) -> list[str]:
+    """All sensor entities of the device that provides the SOC.
+
+    A single inverter value can stay constant for hours (an idle battery
+    holds its SOC), and an unchanged value is not reported again. Across
+    the whole device something always moves (grid voltage, frequency), so
+    the freshest report of any of them tells whether the Modbus link lives.
+    """
+    cached = store.get("inverter_entities")
+    if cached is not None:
+        return cached
+    entities = [soc_entity]
+    registry = er.async_get(hass)
+    entry = registry.async_get(soc_entity)
+    if entry is not None and entry.device_id:
+        entities = [
+            e.entity_id
+            for e in er.async_entries_for_device(registry, entry.device_id)
+            if e.domain in ("sensor", "binary_sensor") and not e.disabled
+        ] or [soc_entity]
+    store["inverter_entities"] = entities
+    return entities
+
+
 async def _setup_automation(hass: HomeAssistant, entry: ConfigEntry):
     """Set up internal automation logic using state change listeners."""
     data = entry.data
@@ -257,10 +314,26 @@ async def _run_automation(hass: HomeAssistant, entry: ConfigEntry, store: dict):
     now = time.monotonic()
     now_ts = time.time()
 
-    export_w = _get_entity_state(hass, data[CONF_EXPORT_ENTITY]) * 1000  # kW → W
-    import_w = _get_entity_state(hass, data[CONF_IMPORT_ENTITY]) * 1000
+    # Sources are read without a default: None means "no real value".
+    export_kw = _read_number(hass, data[CONF_EXPORT_ENTITY])
+    import_kw = _read_number(hass, data[CONF_IMPORT_ENTITY])
+    soc_value = _read_number(hass, data[CONF_SOFAR_SOC_ENTITY])
+    store["data_problems"] = data_problems(
+        soc=soc_value,
+        import_kw=import_kw,
+        export_kw=export_kw,
+        inverter_age_s=_report_age(hass, _inverter_entities(hass, store, data[CONF_SOFAR_SOC_ENTITY])),
+        meter_age_s=_report_age(hass, [data[CONF_IMPORT_ENTITY], data[CONF_EXPORT_ENTITY]]),
+        inverter_max_age_s=INVERTER_MAX_AGE_SECONDS,
+        meter_max_age_s=METER_MAX_AGE_SECONDS,
+    )
+
+    # The 0 placeholders below are never acted on: with any data problem
+    # _decide returns from its fail-safe before using them.
+    export_w = (export_kw or 0.0) * 1000  # kW → W
+    import_w = (import_kw or 0.0) * 1000
     pv_w = _get_entity_state(hass, data[CONF_PV_ENTITY])
-    soc = _get_entity_state(hass, data[CONF_SOFAR_SOC_ENTITY])
+    soc = soc_value if soc_value is not None else 0.0
     fault = _get_entity_str(hass, data[CONF_SOFAR_FAULT_ENTITY])
     current_mode = _get_entity_str(hass, data[CONF_SOFAR_MODE_ENTITY])
 
@@ -367,32 +440,89 @@ async def _decide(hass, data, store, now, now_ts, *, export_w, import_w, pv_w, s
         store["decision_reason"] = f"Alarm: {fault} → standby"
         return
 
-    # --- FORCE CHARGE: critical low SOC (always, regardless of strategy) ---
-    if soc < soc_force_charge:
-        if not store.get("force_charge_active"):
+    # --- FAIL-SAFE: never act on missing or stale source data ---
+    problems = store.get("data_problems") or []
+    if problems:
+        if current_mode in (MODE_CHARGE, MODE_DISCHARGE, MODE_STANDBY):
+            await _set_mode(hass, data[CONF_SOFAR_MODE_ENTITY], MODE_AUTO)
+        _set_hold(store, None, None, 0)
+        store["charge_hold_start"] = None
+        store["discharge_hold_start"] = None
+        store["balance_hold_start"] = None
+        store["force_charge_active"] = False
+        store["force_charge_cmd_w"] = 0
+        store["decision_reason"] = f"Fail-safe: {'; '.join(problems)} → auto, no action on missing data"
+        return
+
+    # --- FORCE CHARGE: critical low SOC (regardless of strategy) ---
+    # Starts below soc_force_charge and runs until soc_force_charge_target.
+    # It ranks BELOW the peak guard: it only uses the import headroom the
+    # running quarter still has, and pauses when there is none.
+    force_active = store.get("force_charge_active", False)
+    if soc < soc_force_charge or (force_active and soc < soc_force_charge_target):
+        if not force_active:
             store["force_charge_active"] = True
             store["force_charge_start"] = now
+            store["force_charge_cmd_w"] = 0
+            store["force_charge_cmd_update"] = 0
+        elapsed = now - store.get("force_charge_start", now)
+        if elapsed > FORCE_CHARGE_TIMEOUT:
+            store["force_charge_active"] = False
+            store["force_charge_cmd_w"] = 0
+            await _set_mode(hass, data[CONF_SOFAR_MODE_ENTITY], MODE_AUTO)
+            store["decision_reason"] = "Force charge timeout → auto"
+            return
+
+        commanded = store.get("force_charge_cmd_w", 0) if current_mode == MODE_CHARGE else 0
+        projected = store.get("q_projected_w", 0)
+        rate = peak_safe_charge_rate(
+            wanted_w=force_charge_rate,
+            import_w=import_w,
+            commanded_w=commanded,
+            budget_w=store.get("q_budget_w", peak_threshold),
+            peak_threshold_w=peak_threshold,
+            projected_w=projected,
+        )
+        _set_hold(store, None, None, 0)
+        if rate <= 0:
+            # No headroom: pause in standby, so the low battery is neither
+            # charged into a peak nor discharged further.
+            if current_mode != MODE_STANDBY:
+                await _set_mode(hass, data[CONF_SOFAR_MODE_ENTITY], MODE_STANDBY)
+            store["force_charge_cmd_w"] = 0
+            store["decision_reason"] = (
+                f"Force charge paused: SOC {soc:.0f}% but no peak headroom "
+                f"(import {import_w:.0f}W, projection {projected}W, threshold {peak_threshold:.0f}W) → standby"
+            )
+            return
+
+        # Lower the rate at once (peak safety); raise it only throttled.
+        lower = rate < commanded
+        raise_ok = rate > commanded and _should_update_rate(
+            store, "force_charge_cmd_w", "force_charge_cmd_update", rate, now
+        )
+        if commanded == 0 or lower or raise_ok:
+            # Rate first, then mode: the inverter then starts at the new rate.
+            await _set_number(hass, data[CONF_SOFAR_CHARGE_RATE_ENTITY], rate)
+            store["force_charge_cmd_w"] = rate
+            store["force_charge_cmd_update"] = now
+        if current_mode != MODE_CHARGE:
             await _set_mode(hass, data[CONF_SOFAR_MODE_ENTITY], MODE_CHARGE)
-            await _set_number(hass, data[CONF_SOFAR_CHARGE_RATE_ENTITY], int(force_charge_rate))
-            store["decision_reason"] = f"Force charge: SOC {soc:.0f}% < {soc_force_charge:.0f}% → charge @ {force_charge_rate:.0f}W"
-        else:
-            elapsed = now - store.get("force_charge_start", now)
-            if soc >= soc_force_charge_target:
-                store["force_charge_active"] = False
-                await _set_mode(hass, data[CONF_SOFAR_MODE_ENTITY], MODE_AUTO)
-                store["decision_reason"] = f"Force charge done: SOC {soc:.0f}% >= {soc_force_charge_target:.0f}% → auto"
-            elif elapsed > FORCE_CHARGE_TIMEOUT:
-                store["force_charge_active"] = False
-                await _set_mode(hass, data[CONF_SOFAR_MODE_ENTITY], MODE_AUTO)
-                store["decision_reason"] = "Force charge timeout → auto"
-            else:
-                store["decision_reason"] = (
-                    f"Force charge in progress: SOC {soc:.0f}% → target {soc_force_charge_target:.0f}% "
-                    f"({_fmt_mmss(FORCE_CHARGE_TIMEOUT - elapsed)} until timeout)"
-                )
+        limited = " (peak-limited)" if store["force_charge_cmd_w"] < force_charge_rate else ""
+        store["decision_reason"] = (
+            f"Force charge: SOC {soc:.0f}% → target {soc_force_charge_target:.0f}%, "
+            f"charge @ {store['force_charge_cmd_w']}W{limited} "
+            f"({_fmt_mmss(FORCE_CHARGE_TIMEOUT - elapsed)} until timeout)"
+        )
         return
-    if store.get("force_charge_active"):
+    if force_active:
+        # Target reached: hand over cleanly. Without this the inverter would
+        # keep charging at the last force rate while a strategy hold runs.
         store["force_charge_active"] = False
+        store["force_charge_cmd_w"] = 0
+        if current_mode in (MODE_CHARGE, MODE_STANDBY):
+            await _set_mode(hass, data[CONF_SOFAR_MODE_ENTITY], MODE_AUTO)
+            current_mode = MODE_AUTO
 
     # === STRATEGY DISPATCH ===
 
@@ -547,14 +677,41 @@ async def _decide(hass, data, store, now, now_ts, *, export_w, import_w, pv_w, s
                 _set_hold(store, "charge", now, CHARGE_HOLD_SECONDS)
                 store["decision_reason"] = f"Peak shaving recovery pending: SOC {soc:.0f}% < {recovery_soc:.0f}% (hold {_fmt_mmss(CHARGE_HOLD_SECONDS)})"
             elif now - store["charge_hold_start"] >= CHARGE_HOLD_SECONDS:
-                recovery_rate = min(1500, int(DEFAULT_MAX_RATE * 0.5))
-                if current_mode != MODE_CHARGE:
-                    await _set_mode(hass, data[CONF_SOFAR_MODE_ENTITY], MODE_CHARGE)
-                if _should_update_rate(store, "last_charge_rate", "last_charge_rate_update", recovery_rate, now):
+                # Grid charging, so it is held to the quarter's import headroom
+                # exactly like a force charge.
+                commanded = store.get("last_charge_rate", 0) if current_mode == MODE_CHARGE else 0
+                recovery_rate = peak_safe_charge_rate(
+                    wanted_w=min(1500, int(DEFAULT_MAX_RATE * 0.5)),
+                    import_w=import_w,
+                    commanded_w=commanded,
+                    budget_w=budget,
+                    peak_threshold_w=peak_threshold,
+                    projected_w=projected,
+                )
+                if recovery_rate <= 0:
+                    if current_mode not in (MODE_AUTO, MODE_STANDBY):
+                        await _set_mode(hass, data[CONF_SOFAR_MODE_ENTITY], MODE_AUTO)
+                    store["last_charge_rate"] = 0
+                    store["decision_reason"] = (
+                        f"Peak shaving recovery paused: SOC {soc:.0f}% < {recovery_soc:.0f}% but no peak headroom "
+                        f"(import {import_w:.0f}W, threshold {peak_threshold:.0f}W) → auto"
+                    )
+                    _set_hold(store, None, None, 0)
+                    return
+                lower = recovery_rate < commanded
+                raise_ok = recovery_rate > commanded and _should_update_rate(
+                    store, "last_charge_rate", "last_charge_rate_update", recovery_rate, now
+                )
+                if commanded == 0 or lower or raise_ok:
                     await _set_number(hass, data[CONF_SOFAR_CHARGE_RATE_ENTITY], recovery_rate)
                     store["last_charge_rate_update"] = now
                     store["last_charge_rate"] = recovery_rate
-                store["decision_reason"] = f"Peak shaving recovery: SOC {soc:.0f}% < {recovery_soc:.0f}% → charge @ {recovery_rate}W from grid"
+                if current_mode != MODE_CHARGE:
+                    await _set_mode(hass, data[CONF_SOFAR_MODE_ENTITY], MODE_CHARGE)
+                store["decision_reason"] = (
+                    f"Peak shaving recovery: SOC {soc:.0f}% < {recovery_soc:.0f}% "
+                    f"→ charge @ {store['last_charge_rate']}W from grid"
+                )
                 _set_hold(store, None, None, 0)
                 store["discharge_hold_start"] = None
                 store["balance_hold_start"] = None

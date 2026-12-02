@@ -2,7 +2,7 @@
 
 DOMAIN = "sofar_me3000sp"
 
-VERSION = "2.5.9"
+VERSION = "2.6.0"
 
 # Config entry keys
 CONF_EXPORT_ENTITY = "export_entity"
@@ -43,6 +43,10 @@ CHARGE_HOLD_SECONDS = 300  # 5 min
 DISCHARGE_HOLD_SECONDS = 300
 BALANCE_HOLD_SECONDS = 600  # 10 min
 FORCE_CHARGE_TIMEOUT = 14400  # 4 uur
+
+# Source-data freshness (fail-safe): older than this = treated as missing
+INVERTER_MAX_AGE_SECONDS = 300  # ~10 Modbus polls at 30 s
+METER_MAX_AGE_SECONDS = 300
 
 # Automation modes
 MODE_AUTO = "auto"

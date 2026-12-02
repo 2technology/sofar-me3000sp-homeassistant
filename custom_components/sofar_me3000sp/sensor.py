@@ -52,6 +52,7 @@ from .const import (
 )
 from .entity import _get_device_info
 from .number import _get_number_helper
+from .safety import parse_number
 
 _INVALID_STATES = ("unavailable", "unknown", "none", "")
 
@@ -349,6 +350,8 @@ class SofarDecisionReasonSensor(SensorEntity):
             "forecast_tomorrow_kwh": store.get("forecast_tomorrow_kwh"),
             "forecast_next_hour_wh": store.get("forecast_next_hour_wh"),
             "forecast_available": store.get("forecast_available", False),
+            "data_problems": store.get("data_problems") or [],
+            "force_charge_rate_w": store.get("force_charge_cmd_w", 0) if store.get("force_charge_active") else 0,
         }
 
 
@@ -459,14 +462,16 @@ class SofarStrategyStatusSensor(SensorEntity):
 
         data = self._entry.data
         import_w = _get_float(self._hass, data[CONF_IMPORT_ENTITY]) * 1000
-        soc = _get_float(self._hass, data[CONF_SOFAR_SOC_ENTITY])
+        soc_state = self._hass.states.get(data[CONF_SOFAR_SOC_ENTITY])
+        soc_value = parse_number(soc_state.state) if soc_state is not None else None
+        soc_text = f"{soc_value:.0f}%" if soc_value is not None else "n/a"
         monthly_peak = store.get("monthly_peak_w", 0)
         peak_threshold = _get_number_helper(self._hass, self._entry.entry_id, NUMBER_PEAK_THRESHOLD_W, DEFAULT_PEAK_THRESHOLD_W)
 
         self._attr_native_value = (
             f"Strategie: {strategy_label} | "
             f"Import: {import_w:.0f}W | "
-            f"SOC: {soc:.0f}% | "
+            f"SOC: {soc_text} | "
             f"Piek: {monthly_peak:.0f}W / {peak_threshold:.0f}W | "
             f"{decision_reason}"
         )
