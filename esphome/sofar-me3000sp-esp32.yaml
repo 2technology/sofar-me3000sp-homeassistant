@@ -1,6 +1,9 @@
 # =============================================================================
 # ESPHome configuratie voor SOFAR ME3000SP — ESP32 + MAX3485 RS485
-# Volledige read/write control via Modbus functiecode 0x42 (Passive Mode)
+# Uitlezen via Modbus (function code 0x03), sturen via function code 0x42
+# (Passive Mode)
+#
+# Getest met ESPHome 2026.11.
 #
 # Hardware:
 #   - ESP32 Dev Board
@@ -9,9 +12,19 @@
 #                 ESP32 GPIO4→MAX3485 DE+RE (samen)
 #                 ESP32 3.3V→MAX3485 VCC, ESP32 GND→MAX3485 GND
 #   - MAX3485 A→ME3000SP 485s-A, B→ME3000SP 485s-B
+#     Gebruik één getwist paar voor A en B en laat geen ongebruikte aders
+#     gestript loshangen.
 #
 # ⚠️ De ME3000SP moet in PASSIVE MODE staan (via het display-menu)
 # GPIO4 drijft DE+RE — de MAX3485 schakelt tussen TX en RX
+#
+# Stuurcommando's (0x42) gaan rechtstreeks op de UART (script send_passive) en
+# niet via de Modbus-component. Reden: zodra de omvormer vermogen omzet, kan er
+# via de 485s-poort storing binnenkomen. De Modbus-component wacht op een
+# stille bus en zendt dan niet meer, zodat een lopende lading niet te stoppen
+# is. Het rechtstreekse commando vertrekt altijd. Het lezen blijft tijdens
+# zo'n storing onmogelijk: dat vraagt een oplossing in de hardware
+# (bekabeling, geïsoleerde RS485-module).
 # =============================================================================
 
 substitutions:
@@ -25,13 +38,10 @@ esphome:
     priority: -100
     then:
       # Zet inverter in auto-modus bij boot (veilige default)
-      # Priority -100: wacht tot modbus_controller (priority -10) ready is
+      # Priority -100: wacht tot uart en modbus_controller klaar zijn
       - lambda: |-
           ESP_LOGI("sofar", "Boot: setting auto mode");
-          auto *controller = id(me3000sp);
-          std::vector<uint8_t> payload = {0x01, 0x42, 0x01, 0x03, 0x00, 0x00};
-          auto command = modbus_controller::ModbusCommandItem::create_custom_command(controller, payload);
-          controller->queue_command(command);
+          id(send_passive).execute(3, 0);
 
 esp32:
   board: esp32dev
@@ -65,6 +75,11 @@ captive_portal:
 # GPIO17 = TX (naar MAX3485 DI)
 # GPIO16 = RX (van MAX3485 RO)
 # GPIO4  = flow_control (MAX3485 DE + RE samen)
+#
+# Diagnose: zet de logger op DEBUG en haal het debug-blok hieronder uit
+# commentaar. Het log toont dan elke verzonden (>>>) en ontvangen (<<<) reeks
+# bytes in hex. Een geldig antwoord begint met "01 03"; een ononderbroken
+# stroom willekeurige bytes zonder dat de ESP zendt, is storing op de lijn.
 # ---------------------------------------------------------------------------
 uart:
   id: mod_bus
@@ -74,11 +89,21 @@ uart:
   stop_bits: 1
   data_bits: 8
   parity: NONE
+  # debug:
+  #   direction: BOTH
+  #   dummy_receiver: false
+  #   after:
+  #     bytes: 128
+  #     timeout: 50ms
+  #   sequence:
+  #     - lambda: UARTDebug::log_hex(direction, bytes, ' ');
 
+# send_wait_time 500 ms: de omvormer antwoordt op een 0x42-commando na
+# ongeveer 214 ms.
 modbus:
   id: modbus_me3000sp
   uart_id: mod_bus
-  send_wait_time: 200ms
+  send_wait_time: 500ms
   flow_control_pin: GPIO4
 
 modbus_controller:
@@ -88,6 +113,48 @@ modbus_controller:
     command_throttle: 100ms
     setup_priority: -10
     update_interval: 30s
+
+# ===========================================================================
+# SCRIPT — stuurcommando rechtstreeks op de UART
+# Frame: 01 42 01 <cmd> <waarde hoog> <waarde laag> <CRC laag> <CRC hoog>
+#   cmd 0 = standby (waarde 0x5555), 1 = discharge (W), 2 = charge (W),
+#   3 = auto (waarde 0)
+# Elk commando gaat twee keer de deur uit, 700 ms na elkaar: de commando's
+# zijn idempotent en een tweede poging vangt een botsing met een lopend
+# leesverzoek op. Het antwoord van de omvormer (01 42 02 ...) verschijnt in
+# het log als "unexpected frame, function code 0x42"; dat is onschuldig.
+# GPIO4 (DE+RE) is als uitgang ingesteld door de Modbus-component; het script
+# zet alleen het niveau. De 4 ms pauze vóór het frame is de stilte die Modbus
+# tussen twee frames vraagt.
+# ===========================================================================
+script:
+  - id: send_passive
+    mode: queued
+    max_runs: 4
+    parameters:
+      cmd: int
+      value: int
+    then:
+      - repeat:
+          count: 2
+          then:
+            - lambda: |-
+                uint8_t f[8] = {0x01, 0x42, 0x01, (uint8_t) cmd,
+                                (uint8_t) ((value >> 8) & 0xFF), (uint8_t) (value & 0xFF), 0, 0};
+                uint16_t crc = 0xFFFF;
+                for (int i = 0; i < 6; i++) {
+                  crc ^= f[i];
+                  for (int b = 0; b < 8; b++) crc = (crc & 1) ? (crc >> 1) ^ 0xA001 : (crc >> 1);
+                }
+                f[6] = crc & 0xFF;
+                f[7] = crc >> 8;
+                gpio_set_level(GPIO_NUM_4, 1);
+                delayMicroseconds(4000);
+                id(mod_bus).write_array(f, 8);
+                id(mod_bus).flush();
+                delayMicroseconds(1500);
+                gpio_set_level(GPIO_NUM_4, 0);
+            - delay: 700ms
 
 # ===========================================================================
 # TEXT SENSORS
@@ -102,7 +169,7 @@ text_sensor:
     address: 0x0200
     raw_encode: HEXBYTES
     lambda: |-
-      uint16_t value = modbus_controller::word_from_hex_str(x, 0);
+      uint16_t value = modbus::helpers::word_from_hex_str(x, 0);
       switch (value) {
         case 0: return std::string("Wait");
         case 1: return std::string("Check");
@@ -115,7 +182,13 @@ text_sensor:
         default: return std::string("Unknown");
       }
 
-  # --- Fault Messages (0x0201-0x0205) met volledige bit-decode ---
+  # --- Fault Messages (0x0201-0x0205) ---
+  # Vijf registers van 16 bits = fout-ID 01 t/m 80. Modbus stuurt elk register
+  # als [hoge byte, lage byte]; bit n van register r is fout-ID r*16 + n + 1.
+  # Namen: EventList van de ME3000SP-handleiding v1.5. Een ID zonder naam in
+  # die lijst verschijnt als kaal "IDnn". Bij een fout worden de ruwe
+  # registers gelogd, zodat de decodering met het scherm van de omvormer te
+  # vergelijken is.
   - platform: modbus_controller
     modbus_controller_id: me3000sp
     name: "${device_verbose_name} Fault Messages"
@@ -125,109 +198,50 @@ text_sensor:
     register_count: 5
     response_size: 10
     lambda: |-
-      std::string z = "";
+      static const char *const NAMES[80] = {
+        // ID01-16 (0x0201)
+        "GridOVP", "GridUVP", "GridOFP", "GridUFP", "BatOVP", nullptr, nullptr, nullptr,
+        "HW_LLCBus_OVP", "HW_Boost_OVP", "HwBuckBoostOCP", "HwBatOCP", nullptr, nullptr, "HwAcOCP", nullptr,
+        // ID17-32 (0x0202)
+        "HwADFaultIGrid", "HwADFaultDCI", "HwADFaultVGrid", nullptr, "MChip_Fault", "HwAuxPowerFault", nullptr, nullptr,
+        "LLCBusOVP", "SwBusOVP", "BatOCP", "DciOCP", "SwOCPInstant", "BuckOCP", "AcRmsOCP", nullptr,
+        // ID33-48 (0x0203)
+        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+        // ID49-64 (0x0204)
+        "ConsistentFault_VGrid", "ConsistentFault_FGrid", "ConsistentFault_DCI", "BatCommunicatonFlag", "SpiCommLose", "SciCommLose", "RecoverRelayFail", nullptr,
+        "OverTempFault_BAT", "OverTempFault_HeatSink", "OverTempFault_Env", nullptr, nullptr, nullptr, nullptr, nullptr,
+        // ID65-80 (0x0205)
+        "unrecoverHwAcOCP", "unrecoverBusOVP", "BitEPSunrecoverBatOcP", nullptr, nullptr, "unrecoverOCPInstant", nullptr, nullptr,
+        nullptr, nullptr, "unrecoverEEPROM_W", "unrecoverEEPROM_R", "unrecoverRelayFail", nullptr, nullptr, nullptr
+      };
       int idx = item->offset;
-      // Byte 0
-      if ((data[idx] & 0x01) != 0) z += "ID01-GridOVP, ";
-      if ((data[idx] & 0x02) != 0) z += "ID02-GridUVP, ";
-      if ((data[idx] & 0x04) != 0) z += "ID03-GridOFP, ";
-      if ((data[idx] & 0x08) != 0) z += "ID04-GridUFP, ";
-      if ((data[idx] & 0x10) != 0) z += "ID05-BattOVP, ";
-      if ((data[idx] & 0x20) != 0) z += "ID06-GridLVRT, ";
-      if ((data[idx] & 0x40) != 0) z += "ID07, ";
-      if ((data[idx] & 0x80) != 0) z += "ID08, ";
-      // Byte 1
-      idx++;
-      if ((data[idx] & 0x01) != 0) z += "ID09-PVOVP, ";
-      if ((data[idx] & 0x02) != 0) z += "ID10-IpvUnbalance, ";
-      if ((data[idx] & 0x04) != 0) z += "ID11-PvConfigSetWrong, ";
-      if ((data[idx] & 0x08) != 0) z += "ID12-GFCIFault, ";
-      if ((data[idx] & 0x10) != 0) z += "ID13-PhaseSequenceFault, ";
-      if ((data[idx] & 0x20) != 0) z += "ID14-HwBoostOCP, ";
-      if ((data[idx] & 0x40) != 0) z += "ID15-HwAcOCP, ";
-      if ((data[idx] & 0x80) != 0) z += "ID16-AcRmsOCP, ";
-      // Byte 2
-      idx++;
-      if ((data[idx] & 0x01) != 0) z += "ID17-HwADFaultIGrid, ";
-      if ((data[idx] & 0x02) != 0) z += "ID18-HwADFaultDCI, ";
-      if ((data[idx] & 0x04) != 0) z += "ID19-HwADFaultVGrid, ";
-      if ((data[idx] & 0x08) != 0) z += "ID20-GFCIDeviceFault, ";
-      if ((data[idx] & 0x10) != 0) z += "ID21-MChipFault, ";
-      if ((data[idx] & 0x20) != 0) z += "ID22-HwAuxPowerFault, ";
-      if ((data[idx] & 0x40) != 0) z += "ID23-BusVoltZeroFault, ";
-      if ((data[idx] & 0x80) != 0) z += "ID24-IacRmsUnbalance, ";
-      // Byte 3
-      idx++;
-      if ((data[idx] & 0x01) != 0) z += "ID25-BusUVP, ";
-      if ((data[idx] & 0x02) != 0) z += "ID26-BusOVP, ";
-      if ((data[idx] & 0x04) != 0) z += "ID27-VbusUnbalance, ";
-      if ((data[idx] & 0x08) != 0) z += "ID28-DciOCP, ";
-      if ((data[idx] & 0x10) != 0) z += "ID29-SwOCPInstant, ";
-      if ((data[idx] & 0x20) != 0) z += "ID30-SwBOCPInstant, ";
-      // Byte 4
-      idx++;
-      if (data[idx] != 0) z += "ID33-40, ";
-      // Byte 5
-      idx++;
-      if (data[idx] != 0) z += "ID41-48, ";
-      // Byte 6
-      idx++;
-      if ((data[idx] & 0x01) != 0) z += "ID49-ConsistentFaultVGrid, ";
-      if ((data[idx] & 0x02) != 0) z += "ID50-ConsistentFaultFGrid, ";
-      if ((data[idx] & 0x04) != 0) z += "ID51-ConsistentFaultDCI, ";
-      if ((data[idx] & 0x08) != 0) z += "ID52-ConsistentFaultGFCI, ";
-      if ((data[idx] & 0x10) != 0) z += "ID53-SpiCommLose, ";
-      if ((data[idx] & 0x20) != 0) z += "ID54-SciCommLose, ";
-      if ((data[idx] & 0x40) != 0) z += "ID55-RelayTestFail, ";
-      if ((data[idx] & 0x80) != 0) z += "ID56-PvIsoFault, ";
-      // Byte 7
-      idx++;
-      if ((data[idx] & 0x01) != 0) z += "ID57-OverTempFaultInv, ";
-      if ((data[idx] & 0x02) != 0) z += "ID58-OverTempFaultBoost, ";
-      if ((data[idx] & 0x04) != 0) z += "ID59-OverTempFaultEnv, ";
-      if ((data[idx] & 0x08) != 0) z += "ID60-PEConnectFault, ";
-      // Byte 8
-      idx++;
-      if ((data[idx] & 0x01) != 0) z += "ID65-UnrecoverHwAcOCP, ";
-      if ((data[idx] & 0x02) != 0) z += "ID66-UnrecoverBusOVP, ";
-      if ((data[idx] & 0x04) != 0) z += "ID67-UnrecoverIacRmsUnbalance, ";
-      if ((data[idx] & 0x08) != 0) z += "ID68-UnrecoverIpvUnbalance, ";
-      if ((data[idx] & 0x10) != 0) z += "ID69-UnrecoverVbusUnbalance, ";
-      if ((data[idx] & 0x20) != 0) z += "ID70-UnrecoverOCPInstant, ";
-      if ((data[idx] & 0x40) != 0) z += "ID71-UnrecoverPvConfigSetWrong, ";
-      // Byte 9
-      idx++;
-      if ((data[idx] & 0x02) != 0) z += "ID74-UnrecoverIPVInstant, ";
-      if ((data[idx] & 0x04) != 0) z += "ID75-UnrecoverWRITEEEPROM, ";
-      if ((data[idx] & 0x08) != 0) z += "ID76-UnrecoverREADEEPROM, ";
-      if ((data[idx] & 0x10) != 0) z += "ID77-UnrecoverRelayFail, ";
-      if (z.length() > 2) {
-        z.pop_back();
-        z.pop_back();
+      uint16_t reg[5];
+      bool any = false;
+      for (int r = 0; r < 5; r++) {
+        reg[r] = ((uint16_t) data[idx + 2 * r] << 8) | (uint16_t) data[idx + 2 * r + 1];
+        if (reg[r] != 0) any = true;
       }
-      if (z.empty()) z = "OK";
+      if (!any) return std::string("OK");
+      ESP_LOGW("sofar", "Fault registers 0x0201-0x0205: %04X %04X %04X %04X %04X",
+               reg[0], reg[1], reg[2], reg[3], reg[4]);
+      std::string z = "";
+      for (int r = 0; r < 5; r++) {
+        for (int b = 0; b < 16; b++) {
+          if ((reg[r] & (1 << b)) == 0) continue;
+          int n = r * 16 + b;
+          char buf[8];
+          snprintf(buf, sizeof(buf), "ID%02d", n + 1);
+          if (!z.empty()) z += ", ";
+          z += buf;
+          if (NAMES[n] != nullptr) {
+            z += "-";
+            z += NAMES[n];
+          }
+        }
+      }
       if (z.length() > 250) z = z.substr(0, 250) + "...";
       return {z};
-
-  # --- Battery Type (0x10B0) ---
-  - platform: modbus_controller
-    modbus_controller_id: me3000sp
-    name: "${device_verbose_name} Battery Type"
-    id: battery_type
-    register_type: read
-    address: 0x10B0
-    skip_updates: 360
-    lambda: |-
-      char d = data[item->offset + 1];
-      switch (d) {
-        case 0: return std::string("DARFON");
-        case 1: return std::string("PYLON");
-        case 2: return std::string("SOLTARO");
-        case 3: return std::string("ALPHA.ESS");
-        case 4: return std::string("GENERAL");
-        case 100: return std::string("DEFAULT");
-        default: return std::string("Unknown");
-      }
 
 # ===========================================================================
 # SENSORS
@@ -631,33 +645,23 @@ select:
     restore_value: true
     on_value:
       - lambda: |-
-          auto *controller = id(me3000sp);
-
-          if (id(inverter_mode).state == "auto") {
+          if (id(inverter_mode).current_option() == "auto") {
             ESP_LOGI("sofar", "Mode → AUTO");
-            std::vector<uint8_t> payload = {0x01, 0x42, 0x01, 0x03, 0x00, 0x00};
-            auto cmd = modbus_controller::ModbusCommandItem::create_custom_command(controller, payload);
-            controller->queue_command(cmd);
+            id(send_passive).execute(3, 0);
 
-          } else if (id(inverter_mode).state == "standby") {
+          } else if (id(inverter_mode).current_option() == "standby") {
             ESP_LOGI("sofar", "Mode → STANDBY");
-            std::vector<uint8_t> payload = {0x01, 0x42, 0x01, 0x00, 0x55, 0x55};
-            auto cmd = modbus_controller::ModbusCommandItem::create_custom_command(controller, payload);
-            controller->queue_command(cmd);
+            id(send_passive).execute(0, 0x5555);
 
-          } else if (id(inverter_mode).state == "charge") {
+          } else if (id(inverter_mode).current_option() == "charge") {
             int rate = std::min(3000, (int) id(charge_rate).state);
             ESP_LOGI("sofar", "Mode → CHARGE @ %d W", rate);
-            std::vector<uint8_t> payload = {0x01, 0x42, 0x01, 0x02, (uint8_t)(rate >> 8), (uint8_t)(rate & 0xFF)};
-            auto cmd = modbus_controller::ModbusCommandItem::create_custom_command(controller, payload);
-            controller->queue_command(cmd);
+            id(send_passive).execute(2, rate);
 
-          } else if (id(inverter_mode).state == "discharge") {
+          } else if (id(inverter_mode).current_option() == "discharge") {
             int rate = std::min(3000, (int) id(discharge_rate).state);
             ESP_LOGI("sofar", "Mode → DISCHARGE @ %d W", rate);
-            std::vector<uint8_t> payload = {0x01, 0x42, 0x01, 0x01, (uint8_t)(rate >> 8), (uint8_t)(rate & 0xFF)};
-            auto cmd = modbus_controller::ModbusCommandItem::create_custom_command(controller, payload);
-            controller->queue_command(cmd);
+            id(send_passive).execute(1, rate);
           }
 
 # ===========================================================================
@@ -678,13 +682,10 @@ number:
     step: 50
     on_value:
       - lambda: |-
-          if (id(inverter_mode).state == "charge") {
+          if (id(inverter_mode).current_option() == "charge") {
             int rate = std::min(3000, (int) x);
             ESP_LOGI("sofar", "Charge rate → %d W", rate);
-            auto *controller = id(me3000sp);
-            std::vector<uint8_t> payload = {0x01, 0x42, 0x01, 0x02, (uint8_t)(rate >> 8), (uint8_t)(rate & 0xFF)};
-            auto cmd = modbus_controller::ModbusCommandItem::create_custom_command(controller, payload);
-            controller->queue_command(cmd);
+            id(send_passive).execute(2, rate);
           }
 
   - platform: template
@@ -701,13 +702,10 @@ number:
     step: 50
     on_value:
       - lambda: |-
-          if (id(inverter_mode).state == "discharge") {
+          if (id(inverter_mode).current_option() == "discharge") {
             int rate = std::min(3000, (int) x);
             ESP_LOGI("sofar", "Discharge rate → %d W", rate);
-            auto *controller = id(me3000sp);
-            std::vector<uint8_t> payload = {0x01, 0x42, 0x01, 0x01, (uint8_t)(rate >> 8), (uint8_t)(rate & 0xFF)};
-            auto cmd = modbus_controller::ModbusCommandItem::create_custom_command(controller, payload);
-            controller->queue_command(cmd);
+            id(send_passive).execute(1, rate);
           }
 
 # ===========================================================================

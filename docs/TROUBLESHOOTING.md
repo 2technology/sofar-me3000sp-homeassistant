@@ -56,6 +56,44 @@ Dit wijst meestal op:
 - te lange of slechte RS485-kabel
 - stoorbronnen in de buurt (frequentieregelaars, motoren)
 
+## Uitlezing valt weg zodra de batterij laadt of ontlaadt
+Symptoom: de SOFAR-sensoren staan stil of op `unknown` terwijl de omvormer
+vermogen omzet, en komen terug zodra hij in `Wait` of `Standby` staat. In het
+ESPHome-log staat een ononderbroken reeks `Clearing buffer of 8 bytes - parse
+failed`.
+
+Oorzaak: storing van de vermogenselektronica komt via de 485s-poort op de
+RS485-lijn. De Modbus-component van ESPHome wacht op een stille lijn en stuurt
+dan geen leesverzoeken meer.
+
+**Hoe controleer je dat?**
+1. Zet in `esphome/sofar-me3000sp-esp32.yaml` de logger op `DEBUG` en haal het
+   `debug:`-blok onder `uart:` uit commentaar.
+2. Een geldig antwoord ziet eruit als `<<< 01 03 ...`. Storing is een stroom
+   willekeurige bytes zonder dat er een `>>>`-regel aan voorafgaat.
+3. Trek de groene stekker uit de 485s-poort. Stopt de stroom, dan komt de
+   storing uit de omvormer en niet uit de kabel of de ESP.
+
+**Wat helpt**
+- Eén getwist paar voor A en B, kort, weg van batterij- en netkabels. Laat
+  geen ongebruikte aders gestript loshangen.
+- Een geïsoleerde RS485-module in plaats van een gewone MAX485/MAX3485-module.
+- De stuurcommando's (`auto`, `standby`, `charge`, `discharge`) gaan sinds
+  de firmware van december 2026 rechtstreeks op de UART en vertrekken dus ook
+  tijdens de storing. Het lezen blijft dan wel onmogelijk.
+
+Installeer integratie v2.6.0 of nieuwer: die doet niets meer op ontbrekende of
+verouderde meetwaarden.
+
+## Foutmelding `ID52-BatCommunicatonFlag`
+De omvormer krijgt geen data van de batterij. Controleer of de batterij aan
+staat (bij Pylontech: RUN-led groen), of de kabel in de juiste poort zit
+(CAN met CAN, RS485 met RS485) en of het batterijtype in de omvormer klopt.
+
+Firmware van vóór december 2026 toonde deze fout als `ID60-PEConnectFault`:
+de foutbits werden toen met de bytes omgewisseld en met de namen van de
+SOFAR PV-omvormers gedecodeerd.
+
 ## Batterij laadt/ontlaadt niet ondanks dat automation triggert
 Controleer:
 1. In **Developer Tools → States**: staat `select.sofar_me3000sp_sofar_me3000sp_mode` op de verwachte waarde?

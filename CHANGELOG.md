@@ -1,5 +1,43 @@
 # Changelog
 
+## Unreleased — ESPHome firmware
+
+Changes to `esphome/sofar-me3000sp-esp32.yaml` only. Re-flash the ESP32 to get
+them; the integration itself is unchanged.
+
+### Fixed
+
+- **Fault decoding.** The five fault registers were decoded with the two bytes
+  of each register swapped and with the fault names of the SOFAR PV inverters.
+  A battery that stopped communicating showed up as `ID60-PEConnectFault`
+  instead of `ID52-BatCommunicatonFlag`. Names now follow the ME3000SP manual
+  (v1.5); the raw registers are logged whenever a fault is active.
+- **Read-out going offline every cycle.** The Battery Type register (`0x10B0`,
+  function code 4) is no longer polled. The inverter answers it after
+  0.4–1 s, later than the response timeout, and five timeouts in a row marked
+  the whole device offline. The `Battery Type` entity is gone.
+- **Commands sent three times.** `send_wait_time` raised from 200 to 500 ms;
+  the inverter acknowledges a `0x42` command after about 214 ms.
+- **Ported to ESPHome 2026.11** (`select.current_option()`,
+  `modbus::helpers::word_from_hex_str`).
+
+### Changed
+
+- **Control commands bypass the Modbus component.** `auto`, `standby`,
+  `charge` and `discharge` are written straight to the UART by the
+  `send_passive` script, twice, 700 ms apart. On some installations the 485s
+  port carries continuous interference while the inverter converts power. The
+  Modbus component waits for a silent bus and then never transmits, so a
+  running charge could not be stopped. This also removes the deprecated
+  `ModbusCommandItem` / `queue_command` calls that go away in ESPHome 2027.3.0.
+
+### Known limitation
+
+- Reading is still impossible while that interference is present; only
+  hardware fixes it (see `docs/TROUBLESHOOTING.md`). Whether a command gets
+  through the interference has been observed once and not yet tested
+  systematically.
+
 ## v2.6.0 — 2026-11-26
 
 Safety release after a field incident: an `unknown` battery SOC was read as
